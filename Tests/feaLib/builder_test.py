@@ -83,7 +83,7 @@ class BuilderTest(unittest.TestCase):
         spec5f_ii_1 spec5f_ii_2 spec5f_ii_3 spec5f_ii_4
         spec5h1 spec6b_ii spec6d2 spec6e spec6f
         spec6h_ii spec6h_iii_1 spec6h_iii_3d spec8a spec8a_2 spec8b spec8c spec8d
-        spec9a spec9a2 spec9b spec9c1 spec9c2 spec9c3 spec9d spec9e spec9f
+        spec9a spec9a2 spec9a3 spec9b spec9c1 spec9c2 spec9c3 spec9d spec9e spec9f
         spec9g spec10
         bug453 bug457 bug463 bug501 bug502 bug504 bug505 bug506 bug509
         bug512 bug514 bug568 bug633 bug1196 bug1307 bug1459 bug2276 variable_bug2772
@@ -1376,6 +1376,105 @@ class BuilderTest(unittest.TestCase):
             self.build,
             "feature test { sub a by []; test};",
         )
+
+    def test_BASE_feat_minmax_records(self):
+        features = """\
+            table BASE {
+                HorizAxis.BaseTagList romn;
+                HorizAxis.BaseScriptList latn romn 0;
+                HorizAxis.MinMax latn dflt -800, 1200;
+                HorizAxis.MinMax latn DEU -900, 1100,
+                    liga -800, 1000, kern -700, 950;
+            } BASE;
+        """
+        font = self.build(features)
+        # The feature tags need not exist in any GSUB/GPOS feature list.
+        self.assertNotIn("GSUB", font)
+        self.assertNotIn("GPOS", font)
+        script = (
+            font["BASE"].table.HorizAxis.BaseScriptList.BaseScriptRecord[0].BaseScript
+        )
+        # A MinMax without feature records compiles as before.
+        self.assertEqual(script.DefaultMinMax.FeatMinMaxCount, 0)
+        minmax = script.BaseLangSysRecord[0].MinMax
+        self.assertEqual(minmax.FeatMinMaxCount, 2)
+        self.assertEqual(
+            [r.FeatureTableTag for r in minmax.FeatMinMaxRecord],
+            ["kern", "liga"],
+        )
+        self.assertEqual(
+            [
+                (r.MinCoord.Coordinate, r.MaxCoord.Coordinate)
+                for r in minmax.FeatMinMaxRecord
+            ],
+            [(-700, 950), (-800, 1000)],
+        )
+
+    def test_BASE_feat_minmax_order_independent(self):
+        # The records must be stored alphabetically by feature tag, so the
+        # source order must not affect the compiled table.
+        features_a = """\
+            table BASE {
+                HorizAxis.BaseTagList romn;
+                HorizAxis.BaseScriptList latn romn 0;
+                HorizAxis.MinMax latn dflt -800, 1200,
+                    kern -700, 950, liga -800, 1000;
+            } BASE;
+        """
+        features_b = """\
+            table BASE {
+                HorizAxis.BaseTagList romn;
+                HorizAxis.BaseScriptList latn romn 0;
+                HorizAxis.MinMax latn dflt -800, 1200,
+                    liga -800, 1000, kern -700, 950;
+            } BASE;
+        """
+        font_a = self.build(features_a)
+        font_b = self.build(features_b)
+        data_a = font_a["BASE"].compile(font_a)
+        data_b = font_b["BASE"].compile(font_b)
+        self.assertEqual(data_a, data_b)
+
+    def test_BASE_feat_minmax_round_trip(self):
+        features = """\
+            table BASE {
+                HorizAxis.BaseTagList romn;
+                HorizAxis.BaseScriptList latn romn 0;
+                HorizAxis.MinMax latn dflt -800, 1200,
+                    liga -750, 1150;
+                HorizAxis.MinMax latn DEU -900, 1100,
+                    liga -800, 1000, kern -700, 950;
+            } BASE;
+        """
+        font = self.build(features)
+        data = font["BASE"].compile(font)
+
+        # Compile/decompile/recompile is stable.
+        font["BASE"].decompile(data, font)
+        self.assertEqual(font["BASE"].compile(font), data)
+
+        # Saving to a file and reading it back keeps the feature records.
+        path = self.temp_path(".ttf")
+        font.save(path)
+        reloaded = TTFont(path)
+        reloaded_data = reloaded["BASE"].compile(reloaded)
+        self.assertEqual(reloaded_data, data)
+        minmax = (
+            reloaded["BASE"]
+            .table.HorizAxis.BaseScriptList.BaseScriptRecord[0]
+            .BaseScript.BaseLangSysRecord[0]
+            .MinMax
+        )
+        self.assertEqual(minmax.FeatMinMaxCount, 2)
+        self.assertEqual(
+            [r.FeatureTableTag for r in minmax.FeatMinMaxRecord],
+            ["kern", "liga"],
+        )
+
+        # asFea output compiles to the very same table.
+        doc = Parser(StringIO(features)).parse()
+        font_fea = self.build(doc.asFea())
+        self.assertEqual(font_fea["BASE"].compile(font_fea), data)
 
     def test_unmarked_ignore_statement(self):
         name = "bug2949"

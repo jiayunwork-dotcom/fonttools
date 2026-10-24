@@ -778,11 +778,23 @@ class Builder(object):
 
             for c in script[2]:
                 record.BaseScript.BaseValues.BaseCoord.append(self.buildBASECoord(c))
-            for language, min_coord, max_coord in sorted(minmax_for_script):
+            for language, min_coord, max_coord, feat_minmax in sorted(
+                minmax_for_script
+            ):
                 minmax_record = otTables.MinMax()
                 minmax_record.MinCoord = self.buildBASECoord(min_coord)
                 minmax_record.MaxCoord = self.buildBASECoord(max_coord)
-                minmax_record.FeatMinMaxCount = 0
+                # The OpenType spec requires FeatMinMaxRecords to be stored
+                # in alphabetical order by FeatureTableTag.
+                feat_records = []
+                for feature_tag, feat_min, feat_max in sorted(feat_minmax):
+                    feat_record = otTables.FeatMinMaxRecord()
+                    feat_record.FeatureTableTag = feature_tag
+                    feat_record.MinCoord = self.buildBASECoord(feat_min)
+                    feat_record.MaxCoord = self.buildBASECoord(feat_max)
+                    feat_records.append(feat_record)
+                minmax_record.FeatMinMaxRecord = feat_records
+                minmax_record.FeatMinMaxCount = len(feat_records)
                 if language == "dflt":
                     record.BaseScript.DefaultMinMax = minmax_record
                 else:

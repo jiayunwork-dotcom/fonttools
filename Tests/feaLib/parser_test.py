@@ -1994,6 +1994,100 @@ class ParserTest(unittest.TestCase):
             "} BASE;",
         )
 
+    def test_table_BASE_minmax_feature_tags(self):
+        doc = self.parse(
+            "table BASE {"
+            "  HorizAxis.BaseTagList romn;"
+            "  HorizAxis.BaseScriptList latn romn 0, cyrl romn 0;"
+            "  HorizAxis.MinMax latn dflt -800, 1200;"
+            # Written out of alphabetical order; the parser keeps source
+            # order and leaves sorting to the builder.
+            "  HorizAxis.MinMax cyrl RUS -900, 1100, liga -800, 1000,"
+            "      kern -700, 950;"
+            "} BASE;"
+        )
+        axis = doc.statements[0].statements[0]
+        self.assertIsInstance(axis, ast.BaseAxis)
+        self.assertEqual(
+            axis.minmax,
+            [
+                ("latn", "dflt", -800, 1200, []),
+                (
+                    "cyrl",
+                    "RUS ",
+                    -900,
+                    1100,
+                    [("liga", -800, 1000), ("kern", -700, 950)],
+                ),
+            ],
+        )
+
+    def test_table_BASE_minmax_feature_tags_both_axes(self):
+        doc = self.parse(
+            "table BASE {"
+            "  HorizAxis.BaseTagList romn;"
+            "  HorizAxis.BaseScriptList latn romn 0;"
+            "  HorizAxis.MinMax latn dflt -1, 1, kern -2, 2;"
+            "  VertAxis.BaseTagList romn;"
+            "  VertAxis.BaseScriptList latn romn 0;"
+            "  VertAxis.MinMax latn dflt -3, 3, kern -4, 4;"
+            "} BASE;"
+        )
+        horiz_axis, vert_axis = doc.statements[0].statements
+        self.assertEqual(horiz_axis.minmax[0][4], [("kern", -2, 2)])
+        self.assertEqual(vert_axis.minmax[0][4], [("kern", -4, 4)])
+
+    def test_table_BASE_minmax_duplicate_feature_tag(self):
+        self.assertRaisesRegex(
+            FeatureLibError,
+            r"<features>:4:.*Feature tag \"liga\" is repeated in the same "
+            r"MinMax statement",
+            self.parse,
+            "table BASE {\n"
+            "  HorizAxis.BaseTagList romn;\n"
+            "  HorizAxis.BaseScriptList latn romn 0;\n"
+            "  HorizAxis.MinMax latn dflt -1, 1, liga -2, 2, kern -3, 3,"
+            "      liga -4, 4;\n"
+            "} BASE;\n",
+        )
+
+    def test_table_BASE_minmax_feature_tag_too_long(self):
+        self.assertRaisesRegex(
+            FeatureLibError,
+            r"<features>:4:.*Tags cannot be longer than 4 characters",
+            self.parse,
+            "table BASE {\n"
+            "  HorizAxis.BaseTagList romn;\n"
+            "  HorizAxis.BaseScriptList latn romn 0;\n"
+            "  HorizAxis.MinMax latn dflt -1, 1, ligaX -2, 2;\n"
+            "} BASE;\n",
+        )
+
+    def test_table_BASE_minmax_feature_missing_max(self):
+        self.assertRaisesRegex(
+            FeatureLibError,
+            r"<features>:4:.*(Expected a number|Expected a comma between "
+            r"min and max coordinates)",
+            self.parse,
+            "table BASE {\n"
+            "  HorizAxis.BaseTagList romn;\n"
+            "  HorizAxis.BaseScriptList latn romn 0;\n"
+            "  HorizAxis.MinMax latn dflt -1, 1, liga -2;\n"
+            "} BASE;\n",
+        )
+
+    def test_table_BASE_minmax_feature_missing_comma(self):
+        self.assertRaisesRegex(
+            FeatureLibError,
+            r"<features>:4:.*Expected a comma between min and max coordinates",
+            self.parse,
+            "table BASE {\n"
+            "  HorizAxis.BaseTagList romn;\n"
+            "  HorizAxis.BaseScriptList latn romn 0;\n"
+            "  HorizAxis.MinMax latn dflt -1, 1, liga -2 2;\n"
+            "} BASE;\n",
+        )
+
     def test_table_unclosed(self):
         for table, statement in {
             "OS/2": "WeightClass 400;",

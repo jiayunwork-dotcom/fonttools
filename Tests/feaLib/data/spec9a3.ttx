@@ -1,0 +1,236 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ttFont>
+
+  <BASE>
+    <Version value="0x00010000"/>
+    <HorizAxis>
+      <BaseTagList>
+        <!-- BaseTagCount=2 -->
+        <BaselineTag index="0" value="ideo"/>
+        <BaselineTag index="1" value="romn"/>
+      </BaseTagList>
+      <BaseScriptList>
+        <!-- BaseScriptCount=6 -->
+        <BaseScriptRecord index="0">
+          <BaseScriptTag value="cyrl"/>
+          <BaseScript>
+            <BaseValues>
+              <DefaultIndex value="1"/>
+              <!-- BaseCoordCount=2 -->
+              <BaseCoord index="0" Format="1">
+                <Coordinate value="-120"/>
+              </BaseCoord>
+              <BaseCoord index="1" Format="1">
+                <Coordinate value="0"/>
+              </BaseCoord>
+            </BaseValues>
+            <DefaultMinMax>
+              <MinCoord Format="1">
+                <Coordinate value="-800"/>
+              </MinCoord>
+              <MaxCoord Format="1">
+                <Coordinate value="1200"/>
+              </MaxCoord>
+              <!-- FeatMinMaxCount=1 -->
+              <FeatMinMaxRecord index="0">
+                <FeatureTableTag value="liga"/>
+                <MinCoord Format="1">
+                  <Coordinate value="-750"/>
+                </MinCoord>
+                <MaxCoord Format="1">
+                  <Coordinate value="1150"/>
+                </MaxCoord>
+              </FeatMinMaxRecord>
+            </DefaultMinMax>
+            <!-- BaseLangSysCount=2 -->
+            <BaseLangSysRecord index="0">
+              <BaseLangSysTag value="RUS "/>
+              <MinMax>
+                <MinCoord Format="1">
+                  <Coordinate value="-1000"/>
+                </MinCoord>
+                <MaxCoord Format="1">
+                  <Coordinate value="1000"/>
+                </MaxCoord>
+                <!-- FeatMinMaxCount=2 -->
+                <FeatMinMaxRecord index="0">
+                  <FeatureTableTag value="kern"/>
+                  <MinCoord Format="1">
+                    <Coordinate value="-700"/>
+                  </MinCoord>
+                  <MaxCoord Format="1">
+                    <Coordinate value="950"/>
+                  </MaxCoord>
+                </FeatMinMaxRecord>
+                <FeatMinMaxRecord index="1">
+                  <FeatureTableTag value="liga"/>
+                  <MinCoord Format="1">
+                    <Coordinate value="-800"/>
+                  </MinCoord>
+                  <MaxCoord Format="1">
+                    <Coordinate value="1000"/>
+                  </MaxCoord>
+                </FeatMinMaxRecord>
+              </MinMax>
+            </BaseLangSysRecord>
+            <BaseLangSysRecord index="1">
+              <BaseLangSysTag value="SRB "/>
+              <MinMax>
+                <MinCoord Format="1">
+                  <Coordinate value="-999"/>
+                </MinCoord>
+                <MaxCoord Format="1">
+                  <Coordinate value="999"/>
+                </MaxCoord>
+                <!-- FeatMinMaxCount=2 -->
+                <FeatMinMaxRecord index="0">
+                  <FeatureTableTag value="kern"/>
+                  <MinCoord Format="1">
+                    <Coordinate value="-900"/>
+                  </MinCoord>
+                  <MaxCoord Format="1">
+                    <Coordinate value="900"/>
+                  </MaxCoord>
+                </FeatMinMaxRecord>
+                <FeatMinMaxRecord index="1">
+                  <FeatureTableTag value="liga"/>
+                  <MinCoord Format="1">
+                    <Coordinate value="-950"/>
+                  </MinCoord>
+                  <MaxCoord Format="1">
+                    <Coordinate value="950"/>
+                  </MaxCoord>
+                </FeatMinMaxRecord>
+              </MinMax>
+            </BaseLangSysRecord>
+          </BaseScript>
+        </BaseScriptRecord>
+        <BaseScriptRecord index="1">
+          <BaseScriptTag value="grek"/>
+          <BaseScript>
+            <BaseValues>
+              <DefaultIndex value="1"/>
+              <!-- BaseCoordCount=2 -->
+              <BaseCoord index="0" Format="1">
+                <Coordinate value="-120"/>
+              </BaseCoord>
+              <BaseCoord index="1" Format="1">
+                <Coordinate value="0"/>
+              </BaseCoord>
+            </BaseValues>
+            <!-- BaseLangSysCount=0 -->
+          </BaseScript>
+        </BaseScriptRecord>
+        <BaseScriptRecord index="2">
+          <BaseScriptTag value="hang"/>
+          <BaseScript>
+            <BaseValues>
+              <DefaultIndex value="0"/>
+              <!-- BaseCoordCount=2 -->
+              <BaseCoord index="0" Format="1">
+                <Coordinate value="-120"/>
+              </BaseCoord>
+              <BaseCoord index="1" Format="1">
+                <Coordinate value="0"/>
+              </BaseCoord>
+            </BaseValues>
+            <!-- BaseLangSysCount=0 -->
+          </BaseScript>
+        </BaseScriptRecord>
+        <BaseScriptRecord index="3">
+          <BaseScriptTag value="hani"/>
+          <BaseScript>
+            <BaseValues>
+              <DefaultIndex value="0"/>
+              <!-- BaseCoordCount=2 -->
+              <BaseCoord index="0" Format="1">
+                <Coordinate value="-120"/>
+              </BaseCoord>
+              <BaseCoord index="1" Format="1">
+                <Coordinate value="0"/>
+              </BaseCoord>
+            </BaseValues>
+            <!-- BaseLangSysCount=0 -->
+          </BaseScript>
+        </BaseScriptRecord>
+        <BaseScriptRecord index="4">
+          <BaseScriptTag value="kana"/>
+          <BaseScript>
+            <BaseValues>
+              <DefaultIndex value="0"/>
+              <!-- BaseCoordCount=2 -->
+              <BaseCoord index="0" Format="1">
+                <Coordinate value="-120"/>
+              </BaseCoord>
+              <BaseCoord index="1" Format="1">
+                <Coordinate value="0"/>
+              </BaseCoord>
+            </BaseValues>
+            <!-- BaseLangSysCount=0 -->
+          </BaseScript>
+        </BaseScriptRecord>
+        <BaseScriptRecord index="5">
+          <BaseScriptTag value="latn"/>
+          <BaseScript>
+            <BaseValues>
+              <DefaultIndex value="1"/>
+              <!-- BaseCoordCount=2 -->
+              <BaseCoord index="0" Format="1">
+                <Coordinate value="-120"/>
+              </BaseCoord>
+              <BaseCoord index="1" Format="1">
+                <Coordinate value="0"/>
+              </BaseCoord>
+            </BaseValues>
+            <!-- BaseLangSysCount=0 -->
+          </BaseScript>
+        </BaseScriptRecord>
+      </BaseScriptList>
+    </HorizAxis>
+    <VertAxis>
+      <BaseTagList>
+        <!-- BaseTagCount=2 -->
+        <BaselineTag index="0" value="ideo"/>
+        <BaselineTag index="1" value="romn"/>
+      </BaseTagList>
+      <BaseScriptList>
+        <!-- BaseScriptCount=1 -->
+        <BaseScriptRecord index="0">
+          <BaseScriptTag value="latn"/>
+          <BaseScript>
+            <BaseValues>
+              <DefaultIndex value="1"/>
+              <!-- BaseCoordCount=2 -->
+              <BaseCoord index="0" Format="1">
+                <Coordinate value="-120"/>
+              </BaseCoord>
+              <BaseCoord index="1" Format="1">
+                <Coordinate value="0"/>
+              </BaseCoord>
+            </BaseValues>
+            <DefaultMinMax>
+              <MinCoord Format="1">
+                <Coordinate value="-400"/>
+              </MinCoord>
+              <MaxCoord Format="1">
+                <Coordinate value="400"/>
+              </MaxCoord>
+              <!-- FeatMinMaxCount=1 -->
+              <FeatMinMaxRecord index="0">
+                <FeatureTableTag value="liga"/>
+                <MinCoord Format="1">
+                  <Coordinate value="-300"/>
+                </MinCoord>
+                <MaxCoord Format="1">
+                  <Coordinate value="300"/>
+                </MaxCoord>
+              </FeatMinMaxRecord>
+            </DefaultMinMax>
+            <!-- BaseLangSysCount=0 -->
+          </BaseScript>
+        </BaseScriptRecord>
+      </BaseScriptList>
+    </VertAxis>
+  </BASE>
+
+</ttFont>

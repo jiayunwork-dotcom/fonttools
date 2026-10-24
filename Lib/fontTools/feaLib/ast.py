@@ -1875,7 +1875,11 @@ class BaseAxis(Statement):
         self.bases = bases  #: A list of baseline tag names as strings
         self.scripts = scripts  #: A list of script record tuplets (script tag, default baseline tag, base coordinate)
         self.vertical = vertical  #: Boolean; VertAxis if True, HorizAxis if False
-        self.minmax = []  #: A set of minmax record
+        #: A list of minmax records, each a tuple of
+        #: (script tag, language tag, min coordinate, max coordinate,
+        #: feature records), where feature records is a list of
+        #: (feature tag, min coordinate, max coordinate) tuples.
+        self.minmax = []
 
     def build(self, builder):
         """Calls the builder object's ``set_base_axis`` callback."""
@@ -1887,10 +1891,19 @@ class BaseAxis(Statement):
             "{} {} {}".format(a[0], a[1], " ".join(map(str, a[2])))
             for a in self.scripts
         ]
-        minmaxes = [
-            "\n{}Axis.MinMax {} {} {}, {};".format(direction, a[0], a[1], a[2], a[3])
-            for a in self.minmax
-        ]
+
+        def minmax_asfea(a):
+            script, language, min_coord, max_coord, features = a
+            line = "\n{}Axis.MinMax {} {} {}, {}".format(
+                direction, script, language, min_coord, max_coord
+            )
+            # The OpenType spec requires FeatMinMaxRecords to be stored in
+            # alphabetical order by feature tag, so emit them canonically.
+            for feature_tag, feat_min, feat_max in sorted(features):
+                line += ", {} {}, {}".format(feature_tag, feat_min, feat_max)
+            return line + ";"
+
+        minmaxes = [minmax_asfea(a) for a in self.minmax]
         return "{}Axis.BaseTagList {};\n{}{}Axis.BaseScriptList {};".format(
             direction, " ".join(self.bases), indent, direction, ", ".join(scripts)
         ) + "\n".join(minmaxes)

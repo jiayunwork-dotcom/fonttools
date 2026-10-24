@@ -1,0 +1,10 @@
+table BASE {
+   HorizAxis.BaseTagList ideo romn;
+   HorizAxis.BaseScriptList latn romn -120 0, cyrl romn -120 0, grek romn -120 0, hani ideo -120 0, kana ideo -120 0, hang ideo -120 0;
+   HorizAxis.MinMax cyrl dflt -800, 1200, liga -750, 1150;
+   HorizAxis.MinMax cyrl SRB  -999, 999, kern -900, 900, liga -950, 950;
+   HorizAxis.MinMax cyrl RUS  -1000, 1000, kern -700, 950, liga -800, 1000;
+   VertAxis.BaseTagList ideo romn;
+   VertAxis.BaseScriptList latn romn -120 0;
+   VertAxis.MinMax latn dflt -400, 400, liga -300, 300;
+} BASE;

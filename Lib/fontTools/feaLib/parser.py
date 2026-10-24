@@ -1737,13 +1737,36 @@ class Parser(object):
                 self.cur_token_location_,
             )
         max_coord = self.expect_number_()
-        if self.next_token_ == ",":  # feature tag...
-            raise FeatureLibError(
-                "Feature tags are not yet supported in BASE table",
-                self.cur_token_location_,
-            )
+        features = self.parse_base_minmax_features_()
 
-        return script_tag, language, min_coord, max_coord
+        return script_tag, language, min_coord, max_coord, features
+
+    def parse_base_minmax_features_(self):
+        # Parses the optional ", <feature tag> <min>, <max>" records that may
+        # follow the language-level min and max of a MinMax statement. (See
+        # `section 9.a <https://adobe-type-tools.github.io/afdko/OpenTypeFeatureFileSpecification.html#9.a>`_)
+        features = []
+        seen_tags = set()
+        while self.next_token_ == ",":
+            self.expect_symbol_(",")
+            feature_tag = self.expect_tag_()
+            if feature_tag in seen_tags:
+                raise FeatureLibError(
+                    'Feature tag "%s" is repeated in the same MinMax statement'
+                    % feature_tag.strip(),
+                    self.cur_token_location_,
+                )
+            seen_tags.add(feature_tag)
+            feat_min = self.expect_number_()
+            self.advance_lexer_()
+            if not (self.cur_token_type_ is Lexer.SYMBOL and self.cur_token_ == ","):
+                raise FeatureLibError(
+                    "Expected a comma between min and max coordinates",
+                    self.cur_token_location_,
+                )
+            feat_max = self.expect_number_()
+            features.append((feature_tag, feat_min, feat_max))
+        return features
 
     def parse_device_(self):
         result = None
