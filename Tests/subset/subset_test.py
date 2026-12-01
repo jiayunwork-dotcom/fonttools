@@ -2622,5 +2622,410 @@ def test_public_subset_save_blocks_missing_colr_layer():
         font.save(io.BytesIO())
 
 
+# ---------------------------------------------------------------------------
+# Public subsetting is transactional: a failed attempt leaves the font, the
+# subsetter's populate() requests and the caller's Options untouched.
+# ---------------------------------------------------------------------------
+
+
+def _bungee_state(font):
+    """Snapshot the comparable state of a Bungee font."""
+    return (
+        list(font.getGlyphOrder()),
+        sorted(font.keys()),
+        {
+            baseGlyph: [layer.name for layer in layers]
+            for baseGlyph, layers in font["COLR"].ColorLayers.items()
+        },
+        _all_cmap_mappings(font),
+    )
+
+
+def test_public_subset_failed_attempt_leaves_font_untouched():
+    # A typo in a requested glyph name aborts the public subset midway.  The
+    # failed attempt must not cost the font its color layers or any other
+    # data, and the font must remain editable and saveable as-is.
+    font = _load_bungee()
+    font.recalcTimestamp = False
+    licensed = set(font.getGlyphOrder())
+    before = _bungee_state(font)
+    original = io.BytesIO()
+    font.save(original)
+    original_bytes = original.getvalue()
+
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=["Agrrave"])  # misspelled: not in the font
+    with pytest.raises(subset.Subsetter.MissingGlyphsSubsettingError):
+        subsetter.subset(font, public_glyphs=licensed)
+
+    assert _bungee_state(font) == before
+    # Saving now produces the very same bytes as before the failed attempt.
+    out = io.BytesIO()
+    font.save(out)
+    assert out.getvalue() == original_bytes
+
+    # The font is still fully editable without reopening the input file.
+    pen = TTGlyphPen(None)
+    pen.moveTo((0, 0))
+    pen.lineTo((10, 0))
+    pen.lineTo((10, 10))
+    pen.closePath()
+    font["glyf"]["A"] = pen.glyph()
+    font.save(io.BytesIO())
+
+
+def test_public_subset_failure_preserves_identity_edits_and_lazy_tables(tmp_path):
+    # A lazily opened font: a failed public subset must not force-load
+    # unrelated tables, must keep loaded table objects identical (unsaved
+    # edits included), and must keep every on-disk table available.
+    font_path = tmp_path / "bungee.ttf"
+    font = _load_bungee()
+    font.recalcTimestamp = False
+    font.save(font_path)
+
+    lazy_font = TTFont(font_path, lazy=True)
+    reader = lazy_font.reader
+    disk_tags = set(reader.keys())
+    head = lazy_font["head"]
+    glyf = lazy_font["glyf"]
+    head.fontRevision = 9.5  # unsaved edit on a loaded table
+    assert not lazy_font.isLoaded("name")
+    assert not lazy_font.isLoaded("hmtx")
+
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=["Agrrave"])
+    with pytest.raises(subset.Subsetter.MissingGlyphsSubsettingError):
+        subsetter.subset(lazy_font, public_glyphs=set(lazy_font.getGlyphOrder()))
+
+    # Loaded tables keep their object identity and their unsaved edits.
+    assert lazy_font["head"] is head
+    assert lazy_font["glyf"] is glyf
+    assert lazy_font["head"].fontRevision == 9.5
+    # Tables the failed attempt did not need are still lazily readable from
+    # the same reader; nothing was force-loaded or dropped from disk state.
+    assert lazy_font.reader is reader
+    assert set(lazy_font.reader.keys()) == disk_tags
+    assert not lazy_font.isLoaded("name")
+    assert not lazy_font.isLoaded("hmtx")
+    # The original file does not need to be reopened to keep working.
+    lazy_font["name"].setName("Edited", 1, 3, 1, 0x409)
+    out = io.BytesIO()
+    lazy_font.save(out)
+    assert TTFont(io.BytesIO(out.getvalue()))["name"].getDebugName(1) == "Edited"
+
+
+def test_public_subset_failure_preserves_populate_requests():
+    font = _load_bungee()
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=["Agrave", "Agrrave"], gids=[1], unicodes=[0xC0])
+
+    with pytest.raises(subset.Subsetter.MissingGlyphsSubsettingError):
+        subsetter.subset(font, public_glyphs=set(font.getGlyphOrder()))
+
+    assert subsetter.glyph_names_requested == {"Agrave", "Agrrave"}
+    assert subsetter.glyph_ids_requested == {1}
+    assert subsetter.unicodes_requested == {0xC0}
+
+
+def test_public_subset_never_mutates_caller_options():
+    import copy
+
+    for should_fail in (False, True):
+        font = _load_bungee()
+        options = subset.Options(passthrough_tables=True, glyph_names=False)
+        snapshot = copy.deepcopy(vars(options))
+        subsetter = subset.Subsetter(options)
+        subsetter.populate(glyphs=["Agrrave" if should_fail else "Agrave"])
+        if should_fail:
+            with pytest.raises(subset.Subsetter.MissingGlyphsSubsettingError):
+                subsetter.subset(font, public_glyphs=set(font.getGlyphOrder()))
+        else:
+            subsetter.subset(font, public_glyphs=set(font.getGlyphOrder()))
+
+        assert vars(options) == snapshot
+        assert subsetter.options is options
+
+
+def test_public_subset_failure_installs_no_save_constraint():
+    font = _load_bungee()
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=["Agrrave"])
+    with pytest.raises(subset.Subsetter.MissingGlyphsSubsettingError):
+        subsetter.subset(font, public_glyphs=set(font.getGlyphOrder()))
+
+    assert not hasattr(font, subset._PUBLIC_SUBSET_CONSTRAINT_ATTR)
+    assert "save" not in font.__dict__
+    # No constraint is enforced on save, and saving works.
+    assert font.save(io.BytesIO()) is None
+
+
+def test_public_subset_retry_after_failure_succeeds():
+    font = _load_bungee()
+    licensed = set(font.getGlyphOrder())
+
+    bad = subset.Subsetter()
+    bad.populate(glyphs=["Agrrave"])
+    with pytest.raises(subset.Subsetter.MissingGlyphsSubsettingError):
+        bad.subset(font, public_glyphs=licensed)
+
+    # The same subsetter can be reused once missing glyphs are tolerated;
+    # its populate() requests survived the failed attempt.
+    bad.options.ignore_missing_glyphs = True
+    bad.subset(font, public_glyphs=licensed)
+    assert "Agrave" in font.getGlyphOrder()
+    font.save(io.BytesIO())
+
+
+def test_public_subset_failure_after_success_keeps_previous_result():
+    font = _load_bungee()
+    licensed = set(font.getGlyphOrder())
+    first = subset.Subsetter()
+    first.populate(glyphs=["Agrave"])
+    first.subset(font, public_glyphs=licensed)
+    order_after_success = list(font.getGlyphOrder())
+    colr_after_success = dict(font["COLR"].ColorLayers)
+    constraint = getattr(font, subset._PUBLIC_SUBSET_CONSTRAINT_ATTR)
+
+    second = subset.Subsetter()
+    second.populate(glyphs=["Agrrave"])
+    with pytest.raises(subset.Subsetter.MissingGlyphsSubsettingError):
+        second.subset(font, public_glyphs=set(font.getGlyphOrder()))
+
+    assert font.getGlyphOrder() == order_after_success
+    assert font["COLR"].ColorLayers == colr_after_success
+    assert getattr(font, subset._PUBLIC_SUBSET_CONSTRAINT_ATTR) is constraint
+    # The earlier constraints are still enforced on save.
+    font.save(io.BytesIO())
+    font["cmap"].tables[0].cmap[0x41] = "A"
+    with pytest.raises(ValueError, match="not a public root"):
+        font.save(io.BytesIO())
+
+
+def test_public_subset_success_with_lazy_font(tmp_path):
+    font_path = tmp_path / "bungee.ttf"
+    font = _load_bungee()
+    font.recalcTimestamp = False
+    font.save(font_path)
+
+    lazy_font = TTFont(font_path, lazy=True)
+    assert not lazy_font.isLoaded("glyf")
+    licensed = set(lazy_font.getGlyphOrder())
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=["Agrave"])
+    subsetter.subset(lazy_font, public_glyphs=licensed)
+
+    assert lazy_font.getGlyphOrder() == [
+        ".notdef",
+        "A",
+        "grave",
+        "Agrave",
+        "A.alt002",
+        "Agrave.alt001",
+        "Agrave.alt002",
+        "grave.alt002",
+    ]
+    out = tmp_path / "public.ttf"
+    lazy_font.save(out)
+    assert TTFont(out).getGlyphOrder() == lazy_font.getGlyphOrder()
+
+
+def test_public_subset_with_lazy_layout_tables_loaded(tmp_path):
+    # A font whose GSUB was loaded lazily: its subtables hold references back
+    # to the font.  The public subset must still isolate its mutations from
+    # the caller's table objects, and the dropped table's object must stay
+    # usable for the caller.
+    fb = FontBuilder(1000, isTTF=True)
+    glyph_order = [".notdef", "a", "b"]
+    fb.setupGlyphOrder(glyph_order)
+    fb.setupCharacterMap({0x61: "a"})
+    fb.setupGlyf({name: TTGlyphPen(None).glyph() for name in glyph_order})
+    fb.setupHorizontalMetrics({name: (500, 0) for name in glyph_order})
+    fb.setupHorizontalHeader()
+    fb.setupOS2()
+    fb.setupNameTable({"familyName": "T", "styleName": "Regular"})
+    fb.setupPost()
+    fb.addOpenTypeFeatures("feature liga { sub a a by b; } liga;")
+    font_path = tmp_path / "liga.ttf"
+    fb.save(font_path)
+
+    font = TTFont(font_path, lazy=True)
+    gsub = font["GSUB"]
+    lazy_subtable = gsub.table.LookupList.Lookup[0].SubTable[0]
+    assert "reader" in lazy_subtable.__dict__  # still lazily decompiled
+
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=["a"])
+    subsetter.subset(font, public_glyphs={".notdef", "a", "b"})
+
+    assert "GSUB" not in font
+    assert set(font.keys()) - {"GlyphOrder"} <= PUBLIC_TABLE_WHITELIST
+    # The caller's GSUB object was not destroyed by the subset.
+    ligature = gsub.table.LookupList.Lookup[0].SubTable[0].ligatures["a"][0]
+    assert (ligature.Component, ligature.LigGlyph) == (["a"], "b")
+    font.save(io.BytesIO())
+
+
+def test_public_subset_carries_unsaved_edits_into_result():
+    font = _load_bungee()
+    font["head"].fontRevision = 9.5  # unsaved edit on a loaded table
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=["Agrave"])
+    subsetter.subset(font, public_glyphs=set(font.getGlyphOrder()))
+    assert font["head"].fontRevision == 9.5
+
+
+def _reference_bytes(public_glyphs_requested):
+    """Save bytes of a fresh Bungee font before and after a public subset."""
+    font = _load_bungee()
+    font.recalcTimestamp = False
+    original = io.BytesIO()
+    font.save(original)
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=public_glyphs_requested)
+    subsetter.subset(font, public_glyphs=set(font.getGlyphOrder()))
+    subsetted = io.BytesIO()
+    font.save(subsetted)
+    return original.getvalue(), subsetted.getvalue()
+
+
+def test_public_subset_concurrent_save_writes_one_consistent_version():
+    # A save issued from another thread while the public subset runs waits
+    # for the commit and then writes the complete subset version.
+    import threading
+    import time
+
+    original_bytes, subset_bytes = _reference_bytes(["Agrave"])
+
+    font = _load_bungee()
+    font.recalcTimestamp = False
+    licensed = set(font.getGlyphOrder())
+
+    subset_started = threading.Event()
+    release_subset = threading.Event()
+    real_working_copy = subset._public_working_copy
+
+    def slow_working_copy(f):
+        subset_started.set()
+        assert release_subset.wait(5)
+        return real_working_copy(f)
+
+    errors = []
+    saved = []
+
+    def do_subset():
+        try:
+            subsetter = subset.Subsetter()
+            subsetter.populate(glyphs=["Agrave"])
+            subsetter.subset(font, public_glyphs=licensed)
+        except Exception as exc:  # pragma: no cover - failure path
+            errors.append(exc)
+
+    def do_save():
+        try:
+            assert subset_started.wait(5)
+            stream = io.BytesIO()
+            font.save(stream)
+            saved.append(stream.getvalue())
+        except Exception as exc:  # pragma: no cover - failure path
+            errors.append(exc)
+
+    subset._public_working_copy = slow_working_copy
+    try:
+        subset_thread = threading.Thread(target=do_subset)
+        save_thread = threading.Thread(target=do_save)
+        subset_thread.start()
+        save_thread.start()
+        # Give the save thread ample time to block on the font's lock.
+        time.sleep(0.2)
+        release_subset.set()
+        subset_thread.join(10)
+        save_thread.join(10)
+    finally:
+        subset._public_working_copy = real_working_copy
+
+    assert not errors
+    assert not subset_thread.is_alive() and not save_thread.is_alive()
+    # The save was issued mid-subset, so it must have waited for the commit
+    # and written the complete subset version, byte for byte.
+    assert saved == [subset_bytes]
+    assert saved[0] != original_bytes
+
+
+def test_public_subset_concurrent_saves_are_never_torn():
+    # Saves issued from another thread while a public subset (successful or
+    # failing) is in progress: every saved file is a complete original or a
+    # complete subset version, never a mixture, and no save ever raises.
+    import threading
+
+    original_bytes, subset_bytes = _reference_bytes(["Agrave"])
+    versions = {original_bytes, subset_bytes}
+
+    for failing in (False, True):
+        font = _load_bungee()
+        font.recalcTimestamp = False
+        licensed = set(font.getGlyphOrder())
+        saved = []
+        errors = []
+        subset_started = threading.Event()
+        subset_done = threading.Event()
+        real_working_copy = subset._public_working_copy
+
+        def signaling_working_copy(f):
+            # Fires once the subset is underway and saves start to wait.
+            subset_started.set()
+            return real_working_copy(f)
+
+        def do_subset():
+            try:
+                subsetter = subset.Subsetter()
+                subsetter.populate(glyphs=["Agrrave" if failing else "Agrave"])
+                try:
+                    subsetter.subset(font, public_glyphs=licensed)
+                except subset.Subsetter.MissingGlyphsSubsettingError:
+                    assert failing
+            except Exception as exc:  # pragma: no cover - failure path
+                errors.append(exc)
+            finally:
+                subset_done.set()
+
+        def do_saves():
+            try:
+                assert subset_started.wait(5)
+                while not subset_done.is_set():
+                    stream = io.BytesIO()
+                    font.save(stream)
+                    saved.append(stream.getvalue())
+            except Exception as exc:  # pragma: no cover - failure path
+                errors.append(exc)
+
+        subset._public_working_copy = signaling_working_copy
+        try:
+            subset_thread = threading.Thread(target=do_subset)
+            save_thread = threading.Thread(target=do_saves)
+            subset_thread.start()
+            save_thread.start()
+            subset_thread.join(10)
+            save_thread.join(10)
+        finally:
+            subset._public_working_copy = real_working_copy
+
+        # A save issued after everything is consistent too.
+        stream = io.BytesIO()
+        font.save(stream)
+        saved.append(stream.getvalue())
+
+        assert not errors
+        assert not subset_thread.is_alive() and not save_thread.is_alive()
+        assert saved, "expected at least one save"
+        for data in saved:
+            assert data in versions
+        if failing:
+            # The subset failed, so every save produced the original state.
+            assert set(saved) == {original_bytes}
+            assert font.getGlyphOrder() == TTFont(
+                io.BytesIO(original_bytes)
+            ).getGlyphOrder()
+
+
 if __name__ == "__main__":
     sys.exit(unittest.main())

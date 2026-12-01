@@ -22,7 +22,10 @@ from fontTools.unicodedata import mirrored
 import sys
 import struct
 import array
+import copy
 import logging
+import threading
+import weakref
 from collections import Counter, defaultdict
 from functools import reduce
 from types import MethodType
@@ -3391,6 +3394,21 @@ PUBLIC_SUBSET_TABLES = frozenset(
 #: Attribute used to attach the publishing constraints to a TTFont instance.
 _PUBLIC_SUBSET_CONSTRAINT_ATTR = "_fontTools_public_subset_constraint"
 
+# Re-entrant locks serializing public subsetting and save() per font, keyed
+# weakly so no state is left behind on the font objects themselves.
+_PUBLIC_SUBSET_LOCKS = weakref.WeakKeyDictionary()
+_PUBLIC_SUBSET_LOCKS_GUARD = threading.Lock()
+
+
+def _public_subset_lock(font):
+    """Return the lock serializing public subsets and saves of ``font``."""
+    with _PUBLIC_SUBSET_LOCKS_GUARD:
+        lock = _PUBLIC_SUBSET_LOCKS.get(font)
+        if lock is None:
+            lock = threading.RLock()
+            _PUBLIC_SUBSET_LOCKS[font] = lock
+    return lock
+
 
 def _glyph_has_outline(glyfTable, glyphName):
     """Return True if the glyph carries any outline (contours or components)."""
@@ -3515,8 +3533,12 @@ class _PublicSubsetConstraint:
         constraint = self
 
         def public_save(file, reorderTables=True):
-            constraint.validate(font)
-            return original_save(file, reorderTables=reorderTables)
+            # Validate and write under the font's lock so a concurrent public
+            # subset cannot swap the font state between the check and the
+            # write; the two always see one consistent version of the font.
+            with _public_subset_lock(font):
+                constraint.validate(font)
+                return original_save(file, reorderTables=reorderTables)
 
         self.original_save = original_save
         setattr(font, _PUBLIC_SUBSET_CONSTRAINT_ATTR, self)
@@ -3624,6 +3646,68 @@ def _public_root_decisions(font, subsetter, licensed):
         approved_roots.add(root)
 
     return approved_roots
+
+
+def _public_working_copy(font):
+    """Return a detached working copy of ``font`` for the public pipeline.
+
+    Tables that are already loaded are deep-copied so the pipeline can mutate
+    (or drop) them without touching the caller's objects, while tables that
+    are still on disk stay lazy behind an isolated view of the same reader:
+    nothing gets decompiled that the subset does not actually use, and the
+    original font keeps serving its own unloaded tables afterwards.
+    """
+    working = copy.copy(font)
+    # Instance-level save wrappers and publishing constraints belong to the
+    # original font only; the pipeline must see a plain font.
+    working.__dict__.pop("save", None)
+    working.__dict__.pop(_PUBLIC_SUBSET_CONSTRAINT_ATTR, None)
+    if font.reader is not None:
+        # Shallow-copy the reader so tables deleted by the subset disappear
+        # from the working copy only.  The copy shares the underlying file
+        # object; all reads happen under the font's public-subset lock.
+        reader = object.__new__(font.reader.__class__)
+        reader.__dict__.update(font.reader.__dict__)
+        reader.tables = font.reader.tables.copy()
+        working.reader = reader
+    # Never hand out shared cached table objects to the mutable working copy.
+    working._tableCache = None
+    # Deep-copy the loaded tables.  Lazily decompiled otTables subtables hold
+    # a reference back to their font; pre-seeding the memo with the working
+    # copy keeps those back-references inside the working copy instead of
+    # deep-copying the whole font (and its reader) once per table.  Iterate
+    # over a snapshot: copying a table may transparently decompile its lazy
+    # subtables, which can pull further tables into the original font.
+    memo = {id(font): working}
+    working.tables = {
+        tag: copy.deepcopy(table, memo) for tag, table in list(font.tables.items())
+    }
+    if "glyphOrder" in font.__dict__:
+        working.glyphOrder = list(font.glyphOrder)
+    if "_reverseGlyphOrderDict" in font.__dict__:
+        working._reverseGlyphOrderDict = dict(font._reverseGlyphOrderDict)
+    return working
+
+
+def _commit_public_subset(font, working):
+    """Move the finished public subset from ``working`` into ``font``.
+
+    Tables, glyph order and the remaining on-disk tables take effect as one
+    step.  The caller must hold the font's public-subset lock so a concurrent
+    ``font.save()`` cannot observe a half-swapped state.
+    """
+    font.tables.clear()
+    font.tables.update(working.tables)
+    # The working reader no longer lists the dropped tables; adopt it so the
+    # kept-but-unloaded tables remain lazily readable from the same file.
+    font.reader = working.reader
+    font_dict = font.__dict__
+    working_dict = working.__dict__
+    for attr in ("glyphOrder", "_reverseGlyphOrderDict"):
+        if attr in working_dict:
+            font_dict[attr] = working_dict[attr]
+        else:
+            font_dict.pop(attr, None)
 
 
 class Subsetter(object):
@@ -3968,6 +4052,17 @@ class Subsetter(object):
         Invalid inputs (non-string or unknown glyph names, fonts that are not
         unflavored static TrueType single fonts, COLR v1, or an input
         ``.notdef`` that carries an outline) raise :class:`ValueError`.
+
+        Public subsetting is all-or-nothing: every destructive step runs on a
+        detached working copy, and the original font is only updated once the
+        whole pipeline has succeeded.  If anything raises, the exception
+        propagates unchanged and the font is left exactly as it was — loaded
+        tables keep their identity and their unsaved edits, tables that were
+        not loaded stay lazily readable from the original file, any
+        previously installed save constraints remain in place, and the
+        requests collected by :meth:`populate` are preserved.  The
+        caller-supplied :class:`Options` object is never modified, whether
+        the subset succeeds or fails.
         """
         if public_glyphs is None:
             self._prune_pre_subset(font)
@@ -3976,121 +4071,191 @@ class Subsetter(object):
             self._prune_post_subset(font)
             return
 
-        _validate_public_font(font, public_glyphs)
-        licensed = set(public_glyphs)
+        # Serialize with save() on this font: a save issued from another
+        # thread while the public subset runs waits for the attempt to be
+        # committed or rolled back, and then writes one consistent version.
+        with _public_subset_lock(font):
+            self._subset_public(font, public_glyphs)
 
-        approved_roots = _public_root_decisions(font, self, licensed)
+    def _subset_public(self, font, public_glyphs):
+        """Run the public subsetting pipeline atomically on ``font``."""
+        # Snapshot the subsetter state that the public run re-scopes so it
+        # can be restored unchanged if anything goes wrong.
+        saved_options = self.options
+        saved_glyph_names = set(self.glyph_names_requested)
+        saved_glyph_ids = set(self.glyph_ids_requested)
+        saved_unicodes = set(self.unicodes_requested)
 
-        # Re-scope the populate() requests so the regular pipeline only
-        # publishes roots that passed the outline license.  Borrowed
-        # components and COLR layer glyphs get pulled in by standard closure;
-        # every one of them is licensed, so no unlicensed glyph can leak in.
-        # Names/gids that do not exist in the font are deliberately kept so
-        # the regular pipeline reports them through its standard
-        # MissingGlyphsSubsettingError mechanism.
-        real_glyphs = set(font.getGlyphOrder())
-        missing_names = self.glyph_names_requested - real_glyphs
-        missing_gids = {
-            gid for gid in self.glyph_ids_requested if gid >= len(font.getGlyphOrder())
-        }
-        self.glyph_names_requested = set(approved_roots) | missing_names
-        self.glyph_ids_requested = missing_gids
-        if "cmap" in font:
-            retained_codepoints = set()
-            for table in font["cmap"].tables:
-                if table.format == 14:
-                    continue
-                for codepoint, glyphName in table.cmap.items():
-                    if glyphName in approved_roots:
-                        retained_codepoints.add(codepoint)
-            self.unicodes_requested &= retained_codepoints
+        # Until the first constraint is installed, font.save() knows nothing
+        # about the lock.  Give it a temporary locking wrapper so a save
+        # issued from another thread waits for the commit; the wrapper is
+        # removed again on failure and replaced by the constraint's own
+        # locking wrapper on success.
+        font_dict = font.__dict__
+        had_instance_save = "save" in font_dict
+        instance_save = font_dict.get("save")
+        constraint_present = hasattr(font, _PUBLIC_SUBSET_CONSTRAINT_ATTR)
+        if not constraint_present:
+            base_save = font.save
 
-        # A root with an unlicensed layer loses its COLR record before the
-        # regular COLR closure runs, so the rejected layers are never pulled
-        # in.  Records of glyphs kept merely as components are removed by the
-        # standard subset because those glyphs are not requested roots.
-        if "COLR" in font:
-            colr = font["COLR"]
-            colr.ColorLayers = {
-                baseGlyph: layers
-                for baseGlyph, layers in colr.ColorLayers.items()
-                if baseGlyph in approved_roots
+            def _locked_save(file, reorderTables=True):
+                with _public_subset_lock(font):
+                    return base_save(file, reorderTables=reorderTables)
+
+            font.save = _locked_save
+
+        def restore_save():
+            if constraint_present:
+                return
+            if had_instance_save:
+                font_dict["save"] = instance_save
+            else:
+                font_dict.pop("save", None)
+
+        committed = False
+        try:
+            working = _public_working_copy(font)
+            _validate_public_font(working, public_glyphs)
+            licensed = set(public_glyphs)
+
+            approved_roots = _public_root_decisions(working, self, licensed)
+
+            # Re-scope the populate() requests so the regular pipeline only
+            # publishes roots that passed the outline license.  Borrowed
+            # components and COLR layer glyphs get pulled in by standard
+            # closure; every one of them is licensed, so no unlicensed glyph
+            # can leak in.  Names/gids that do not exist in the font are
+            # deliberately kept so the regular pipeline reports them through
+            # its standard MissingGlyphsSubsettingError mechanism.
+            real_glyphs = set(working.getGlyphOrder())
+            missing_names = self.glyph_names_requested - real_glyphs
+            missing_gids = {
+                gid
+                for gid in self.glyph_ids_requested
+                if gid >= len(working.getGlyphOrder())
             }
+            self.glyph_names_requested = set(approved_roots) | missing_names
+            self.glyph_ids_requested = missing_gids
+            if "cmap" in working:
+                retained_codepoints = set()
+                for table in working["cmap"].tables:
+                    if table.format == 14:
+                        continue
+                    for codepoint, glyphName in table.cmap.items():
+                        if glyphName in approved_roots:
+                            retained_codepoints.add(codepoint)
+                self.unicodes_requested &= retained_codepoints
 
-        # Public output rules override any caller-supplied options.
-        options = self.options
-        options.glyph_names = True
-        options.notdef_glyph = True
-        options.notdef_outline = False
-        options.recommended_glyphs = False
-        options.layout_closure = False
-        options.bidi_closure = False
-        options.retain_gids = False
-        options.passthrough_tables = False
-        options.drop_tables = [
-            tag for tag in options.drop_tables if tag in PUBLIC_SUBSET_TABLES
-        ]
-        # Tables outside the whitelist must never reach the output, regardless
-        # of the original no-subset / drop configuration.
-        for tag in font.keys():
-            if tag == "GlyphOrder":
-                continue
-            if tag not in PUBLIC_SUBSET_TABLES and tag not in options.drop_tables:
-                options.drop_tables.append(tag)
+            # A root with an unlicensed layer loses its COLR record before
+            # the regular COLR closure runs, so the rejected layers are never
+            # pulled in.  Records of glyphs kept merely as components are
+            # removed by the standard subset because those glyphs are not
+            # requested roots.
+            if "COLR" in working:
+                colr = working["COLR"]
+                colr.ColorLayers = {
+                    baseGlyph: layers
+                    for baseGlyph, layers in colr.ColorLayers.items()
+                    if baseGlyph in approved_roots
+                }
 
-        self._prune_pre_subset(font)
-        self._closure_glyphs(font)
-        self._subset_glyphs(font)
-        self._prune_post_subset(font)
-
-        # Defensive cleanup: cmap mappings and COLR records may only name
-        # approved roots, and no table outside the whitelist may survive.
-        if "cmap" in font:
-            for table in font["cmap"].tables:
-                if table.format == 14:
-                    table.uvsDict = {
-                        varSelector: [
-                            (codepoint, glyphName)
-                            for codepoint, glyphName in mappings
-                            if glyphName in approved_roots
-                        ]
-                        for varSelector, mappings in table.uvsDict.items()
-                    }
-                    table.uvsDict = {
-                        varSelector: mappings
-                        for varSelector, mappings in table.uvsDict.items()
-                        if mappings
-                    }
-                else:
-                    table.cmap = {
-                        codepoint: glyphName
-                        for codepoint, glyphName in table.cmap.items()
-                        if glyphName in approved_roots
-                    }
-            def _cmap_nonempty(table):
-                return bool(table.uvsDict) if table.format == 14 else bool(table.cmap)
-
-            font["cmap"].tables = [
-                table for table in font["cmap"].tables if _cmap_nonempty(table)
+            # Public output rules override any caller-supplied options, but
+            # the caller's Options object itself is never modified: the
+            # pipeline runs on a private copy, restored afterwards either
+            # way.
+            options = copy.deepcopy(self.options)
+            options.glyph_names = True
+            options.notdef_glyph = True
+            options.notdef_outline = False
+            options.recommended_glyphs = False
+            options.layout_closure = False
+            options.bidi_closure = False
+            options.retain_gids = False
+            options.passthrough_tables = False
+            options.drop_tables = [
+                tag for tag in options.drop_tables if tag in PUBLIC_SUBSET_TABLES
             ]
-            font["cmap"].numSubTables = len(font["cmap"].tables)
-        if "COLR" in font:
-            font["COLR"].ColorLayers = {
-                baseGlyph: layers
-                for baseGlyph, layers in font["COLR"].ColorLayers.items()
-                if baseGlyph in approved_roots
-            }
-        for tag in list(font.keys()):
-            if tag == "GlyphOrder":
-                continue
-            if tag not in PUBLIC_SUBSET_TABLES:
-                del font[tag]
+            # Tables outside the whitelist must never reach the output,
+            # regardless of the original no-subset / drop configuration.
+            for tag in working.keys():
+                if tag == "GlyphOrder":
+                    continue
+                if tag not in PUBLIC_SUBSET_TABLES and tag not in options.drop_tables:
+                    options.drop_tables.append(tag)
+            self.options = options
 
-        constraint = _PublicSubsetConstraint(licensed, approved_roots)
-        constraint.install(font)
-        # Validate once immediately so a malformed result is reported by
-        # subset() itself rather than waiting for the first save().
-        constraint.validate(font)
+            self._prune_pre_subset(working)
+            self._closure_glyphs(working)
+            self._subset_glyphs(working)
+            self._prune_post_subset(working)
+
+            # Defensive cleanup: cmap mappings and COLR records may only name
+            # approved roots, and no table outside the whitelist may survive.
+            if "cmap" in working:
+                for table in working["cmap"].tables:
+                    if table.format == 14:
+                        table.uvsDict = {
+                            varSelector: [
+                                (codepoint, glyphName)
+                                for codepoint, glyphName in mappings
+                                if glyphName in approved_roots
+                            ]
+                            for varSelector, mappings in table.uvsDict.items()
+                        }
+                        table.uvsDict = {
+                            varSelector: mappings
+                            for varSelector, mappings in table.uvsDict.items()
+                            if mappings
+                        }
+                    else:
+                        table.cmap = {
+                            codepoint: glyphName
+                            for codepoint, glyphName in table.cmap.items()
+                            if glyphName in approved_roots
+                        }
+
+                def _cmap_nonempty(table):
+                    return (
+                        bool(table.uvsDict) if table.format == 14 else bool(table.cmap)
+                    )
+
+                working["cmap"].tables = [
+                    table for table in working["cmap"].tables if _cmap_nonempty(table)
+                ]
+                working["cmap"].numSubTables = len(working["cmap"].tables)
+            if "COLR" in working:
+                working["COLR"].ColorLayers = {
+                    baseGlyph: layers
+                    for baseGlyph, layers in working["COLR"].ColorLayers.items()
+                    if baseGlyph in approved_roots
+                }
+            for tag in list(working.keys()):
+                if tag == "GlyphOrder":
+                    continue
+                if tag not in PUBLIC_SUBSET_TABLES:
+                    del working[tag]
+
+            constraint = _PublicSubsetConstraint(licensed, approved_roots)
+            # Validate the finished working copy before touching the
+            # original font, so even this defensive check cannot leave a
+            # half-applied subset behind.
+            constraint.validate(working)
+
+            # Everything succeeded: swap tables, glyph order and the
+            # remaining on-disk tables into the original font and install
+            # the save-time constraints as one step.
+            _commit_public_subset(font, working)
+            committed = True
+            restore_save()
+            constraint.install(font)
+        finally:
+            self.options = saved_options
+            if not committed:
+                self.glyph_names_requested = saved_glyph_names
+                self.glyph_ids_requested = saved_glyph_ids
+                self.unicodes_requested = saved_unicodes
+                restore_save()
+
         self.public_glyphs = frozenset(licensed)
         self.public_roots = frozenset(approved_roots)
 
