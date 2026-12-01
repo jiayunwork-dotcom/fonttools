@@ -119,6 +119,8 @@ class TTFont(object):
         lazy=None,
         quiet=None,
         _tableCache=None,
+        _tableDataCache=None,
+        _ownsFile=True,
         cfg={},
     ):
         for name in ("verbose", "quiet"):
@@ -132,6 +134,11 @@ class TTFont(object):
         self.recalcTimestamp = recalcTimestamp
         self.tables = {}
         self.reader = None
+        # Set to True by close() for fonts of an isolate_tables collection:
+        # afterwards any table access, including for an already loaded table,
+        # raises a TTLibError.
+        self._closed = False
+        self._accessClosed = False
         self.cfg = cfg.copy() if isinstance(cfg, AbstractConfig) else Config(cfg)
         self.ignoreDecompileErrors = ignoreDecompileErrors
 
@@ -186,7 +193,13 @@ class TTFont(object):
         elif not seekable:
             raise TTLibError("Input file must be seekable when lazy=True")
         self._tableCache = _tableCache
-        self.reader = SFNTReader(file, checkChecksums, fontNumber=fontNumber)
+        self.reader = SFNTReader(
+            file,
+            checkChecksums,
+            fontNumber=fontNumber,
+            tableDataCache=_tableDataCache,
+            _ownsFile=_ownsFile,
+        )
         self.sfntVersion = self.reader.sfntVersion
         self.flavor = self.reader.flavor
         self.flavorData = self.reader.flavorData
@@ -198,9 +211,27 @@ class TTFont(object):
         self.close()
 
     def close(self):
-        """If we still have a reader object, close it."""
+        """Close the font's reader.
+
+        If the font still has a reader object, close it.  This method can be
+        called repeatedly.
+
+        A font that belongs to a TTCollection opened with isolate_tables=True
+        does not own the collection's underlying file (the other fonts still
+        need it), but it is marked closed: afterwards any table access,
+        including for a table that was already decompiled, raises a
+        TTLibError.  In the ordinary case the reader owns its file, which is
+        simply closed while already loaded tables remain accessible.
+        """
+        if self._closed:
+            return
+        self._closed = True
         if self.reader is not None:
             self.reader.close()
+            # Only an isolated collection font keeps the underlying file open
+            # after its reader is "closed"; in that mode the font itself is
+            # shut down, so refuse every further table access.
+            self._accessClosed = not self.reader._ownsFile
 
     def save(self, file, reorderTables=True):
         """Save the font to disk.
@@ -448,6 +479,8 @@ class TTFont(object):
         return len(list(self.keys()))
 
     def __getitem__(self, tag):
+        if self._accessClosed:
+            raise TTLibError("Font has been closed")
         tag = Tag(tag)
         table = self.tables.get(tag)
         if table is None:
@@ -469,12 +502,18 @@ class TTFont(object):
                 return table
         tableClass = getTableClass(tag)
         table = tableClass(tag)
+        # Record the table before decompiling so recursive table accesses
+        # (tables with dependencies) find the same object, but make sure a
+        # failed decompilation removes this half-built table again: it must not
+        # be left behind for another access or, in a collection, another font.
         self.tables[tag] = table
         log.debug("Decompiling '%s' table", tag)
         try:
             table.decompile(data, self)
         except Exception:
             if not self.ignoreDecompileErrors:
+                if self.tables.get(tag) is table:
+                    del self.tables[tag]
                 raise
             # fall back to DefaultTable, retaining the binary table data
             log.exception(

@@ -1,3 +1,14 @@
+Unreleased
+----------
+
+- [ttLib] ``TTCollection`` gained an ``isolate_tables`` keyword. When enabled, the
+  collection is opened lazily from a file path: table data is read from disk only on
+  first access, identical table data (same tag, offset and length) is read once and
+  shared as bytes between the fonts, while every font keeps its own independently
+  decompiled, editable table objects and glyph order. Raw-data reads are thread-safe
+  within the collection, and closing an individual font no longer closes the shared
+  underlying file.
+
 4.59.2 (released 2025-08-27)
 ----------------------------
 

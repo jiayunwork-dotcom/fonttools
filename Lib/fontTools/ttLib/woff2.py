@@ -44,7 +44,14 @@ except ImportError:
 class WOFF2Reader(SFNTReader):
     flavor = "woff2"
 
-    def __init__(self, file, checkChecksums=0, fontNumber=-1):
+    def __init__(
+        self,
+        file,
+        checkChecksums=0,
+        fontNumber=-1,
+        tableDataCache=None,
+        _ownsFile=True,
+    ):
         if not haveBrotli:
             log.error(
                 "The WOFF2 decoder requires the Brotli Python extension, available at: "
@@ -53,6 +60,12 @@ class WOFF2Reader(SFNTReader):
             raise ImportError("No module named brotli")
 
         self.file = file
+        # WOFF2 decompresses everything eagerly into a transform buffer, so
+        # the shared raw-data cache is not applicable; keep the attributes for
+        # compatibility with SFNTReader.
+        self.tableDataCache = tableDataCache
+        self._ownsFile = _ownsFile
+        self.checkChecksums = checkChecksums
 
         signature = Tag(self.file.read(4))
         if signature != b"wOF2":

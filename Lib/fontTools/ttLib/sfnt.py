@@ -44,9 +44,24 @@ class SFNTReader(object):
         # return default object
         return object.__new__(cls)
 
-    def __init__(self, file, checkChecksums=0, fontNumber=-1):
+    def __init__(
+        self,
+        file,
+        checkChecksums=0,
+        fontNumber=-1,
+        tableDataCache=None,
+        _ownsFile=True,
+    ):
         self.file = file
         self.checkChecksums = checkChecksums
+        # Optional shared cache of raw table data; when set, table data is read
+        # from disk at most once per collection (keyed by tag, offset, length)
+        # and shared among the SFNTReaders of the different collection fonts.
+        self.tableDataCache = tableDataCache
+        # Whether self.close() is allowed to close self.file. TTCollections in
+        # 'isolate_tables' mode keep the underlying file open until the whole
+        # collection is closed, so the individual readers don't own it.
+        self._ownsFile = _ownsFile
 
         self.flavor = None
         self.flavorData = None
@@ -106,8 +121,12 @@ class SFNTReader(object):
 
     def __getitem__(self, tag):
         """Fetch the raw table data."""
-        entry = self.tables[Tag(tag)]
-        data = entry.loadData(self.file)
+        tag = Tag(tag)
+        entry = self.tables[tag]
+        if self.tableDataCache is not None:
+            data = self.tableDataCache.load(entry, self.file)
+        else:
+            data = entry.loadData(self.file)
         if self.checkChecksums:
             if tag == "head":
                 # Beh: we have to special-case the 'head' table.
@@ -126,7 +145,8 @@ class SFNTReader(object):
         del self.tables[Tag(tag)]
 
     def close(self):
-        self.file.close()
+        if self._ownsFile:
+            self.file.close()
 
     # We define custom __getstate__ and __setstate__ to make SFNTReader pickle-able
     # and deepcopy-able. When a TTFont is loaded as lazy=True, SFNTReader holds a
@@ -135,12 +155,22 @@ class SFNTReader(object):
     # same named file after unpickling.
 
     def __getstate__(self):
+        # The shared table data cache (and any thread locks it holds) is not
+        # pickleable; a deserialized reader reopens the file on its own, so it
+        # starts with an empty cache and owns the reopened file.
+        if self.tableDataCache is not None:
+            state = self.__dict__.copy()
+            state["tableDataCache"] = None
+            state["_ownsFile"] = True
+        else:
+            state = self.__dict__
+
         if isinstance(self.file, BytesIO):
             # BytesIO is already pickleable, return the state unmodified
-            return self.__dict__
+            return state
 
         # remove unpickleable file attribute, and only store its name and pos
-        state = self.__dict__.copy()
+        state = state.copy()
         del state["file"]
         state["_filename"] = self.file.name
         state["_filepos"] = self.file.tell()
