@@ -3370,6 +3370,262 @@ class Options(object):
         return posargs + passthru_options
 
 
+#: Tables that a public subset is allowed to contain.
+PUBLIC_SUBSET_TABLES = frozenset(
+    (
+        "head",
+        "hhea",
+        "maxp",
+        "OS/2",
+        "hmtx",
+        "cmap",
+        "loca",
+        "glyf",
+        "name",
+        "post",
+        "COLR",
+        "CPAL",
+    )
+)
+
+#: Attribute used to attach the publishing constraints to a TTFont instance.
+_PUBLIC_SUBSET_CONSTRAINT_ATTR = "_fontTools_public_subset_constraint"
+
+
+def _glyph_has_outline(glyfTable, glyphName):
+    """Return True if the glyph carries any outline (contours or components)."""
+    glyph = glyfTable[glyphName]
+    if hasattr(glyph, "data"):
+        return bool(glyph.data)
+    if glyph.isComposite():
+        return bool(glyph.components)
+    return bool(glyph.numberOfContours)
+
+
+def _plain_outline_closure(glyfTable, rootName):
+    """Return (closure, ok).
+
+    ``closure`` is the root glyph together with every glyf component it
+    references recursively.  ``ok`` is False when a referenced component does
+    not exist in the glyf table.
+    """
+    closure = set()
+    stack = [rootName]
+    while stack:
+        name = stack.pop()
+        if name in closure:
+            continue
+        if name not in glyfTable.glyphOrder:
+            return closure, False
+        closure.add(name)
+        stack.extend(glyfTable[name].getComponentNames(glyfTable))
+    return closure, True
+
+
+class _PublicSubsetConstraint:
+    """Publishing constraints that stay attached to a public subset font.
+
+    The constraints live only on the in-memory :class:`TTFont` object; they
+    are never written into the font file, so reopening the produced file does
+    not carry them.  They are re-checked every time the font is saved so that
+    later edits cannot smuggle unlicensed or otherwise invalid data into the
+    public output.
+    """
+
+    def __init__(self, licensed_glyphs, roots):
+        self.licensed_glyphs = frozenset(licensed_glyphs)
+        self.roots = frozenset(roots)
+
+    def validate(self, font):
+        tags = set(font.keys()) - {"GlyphOrder"}
+        illegal = tags - PUBLIC_SUBSET_TABLES
+        if illegal:
+            raise ValueError(
+                "Public subset may only contain the tables %s; found %s"
+                % (sorted(PUBLIC_SUBSET_TABLES), sorted(illegal))
+            )
+
+        if "glyf" not in font:
+            raise ValueError("Public subset must contain a 'glyf' table")
+        glyf = font["glyf"]
+        glyph_order = font.getGlyphOrder()
+
+        notdef = glyph_order[0]
+        if notdef != ".notdef":
+            raise ValueError("Public subset gid 0 must be named '.notdef'")
+        if _glyph_has_outline(glyf, notdef):
+            raise ValueError("Public subset '.notdef' must have no outline")
+
+        # Every retained glyph name must have been licensed, and glyf
+        # component references must resolve.
+        unlicensed = set(glyph_order) - self.licensed_glyphs - {".notdef"}
+        if unlicensed:
+            raise ValueError(
+                "Public subset contains unlicensed glyph names: %s"
+                % sorted(unlicensed)
+            )
+        for name in glyph_order:
+            for component in glyf[name].getComponentNames(glyf):
+                if component not in glyf.glyphOrder:
+                    raise ValueError(
+                        "Glyph '%s' references missing component glyph '%s'"
+                        % (name, component)
+                    )
+
+        # cmap may only map onto the roots that passed licensing in this run.
+        if "cmap" in font:
+            cmap = font["cmap"]
+            for table in cmap.tables:
+                if table.format == 14:
+                    for _varSelector, mappings in table.uvsDict.items():
+                        for _codepoint, glyphName in mappings:
+                            if glyphName is not None and glyphName not in self.roots:
+                                raise ValueError(
+                                    "cmap maps to glyph '%s', which is not a "
+                                    "public root" % glyphName
+                                )
+                else:
+                    for glyphName in table.cmap.values():
+                        if glyphName not in self.roots:
+                            raise ValueError(
+                                "cmap maps to glyph '%s', which is not a "
+                                "public root" % glyphName
+                            )
+
+        # Only COLR v0 color records are allowed, and only for public roots.
+        if "COLR" in font:
+            colr = font["COLR"]
+            if colr.version != 0:
+                raise ValueError("Public subset only supports COLR version 0")
+            for baseGlyph, layers in colr.ColorLayers.items():
+                if baseGlyph not in self.roots:
+                    raise ValueError(
+                        "COLR base glyph '%s' is not a public root" % baseGlyph
+                    )
+                for layer in layers:
+                    if layer.name not in glyf.glyphOrder:
+                        raise ValueError(
+                            "COLR layer glyph '%s' is missing from the font"
+                            % layer.name
+                        )
+
+    def install(self, font):
+        previous = getattr(font, _PUBLIC_SUBSET_CONSTRAINT_ATTR, None)
+        original_save = previous.original_save if previous else font.save
+        constraint = self
+
+        def public_save(file, reorderTables=True):
+            constraint.validate(font)
+            return original_save(file, reorderTables=reorderTables)
+
+        self.original_save = original_save
+        setattr(font, _PUBLIC_SUBSET_CONSTRAINT_ATTR, self)
+        font.save = public_save
+
+
+def _validate_public_font(font, public_glyphs):
+    """Validate the public-mode inputs and the shape of the source font."""
+    if not isinstance(public_glyphs, (set, frozenset)):
+        raise ValueError(
+            "public_glyphs must be a set (or frozenset) of glyph name strings"
+        )
+    bad = [g for g in public_glyphs if not isinstance(g, str)]
+    if bad:
+        raise ValueError("public_glyphs must contain only glyph name strings")
+
+    if getattr(font, "flavor", None) is not None:
+        raise ValueError(
+            "Public subsetting requires an unflavored TrueType font; "
+            "found flavor %r" % font.flavor
+        )
+    reader = getattr(font, "reader", None)
+    if reader is not None and getattr(reader, "numFonts", None) is not None:
+        raise ValueError("Public subsetting does not support font collections")
+    if font.sfntVersion not in ("\x00\x01\x00\x00", "true"):
+        raise ValueError(
+            "Public subsetting requires an unflavored static TrueType font; "
+            "found sfntVersion %r" % font.sfntVersion
+        )
+    if "fvar" in font:
+        raise ValueError("Public subsetting does not support variable fonts")
+    if "glyf" not in font or "loca" not in font:
+        raise ValueError("Public subsetting requires a glyf-based TrueType font")
+    if "CFF " in font or "CFF2" in font:
+        raise ValueError("Public subsetting does not support CFF-based fonts")
+    if "COLR" in font and font["COLR"].version != 0:
+        raise ValueError("Public subsetting only supports COLR version 0")
+
+    unknown = set(public_glyphs) - set(font.getGlyphOrder())
+    if unknown:
+        raise ValueError(
+            "public_glyphs contains glyph names not present in the font: %s"
+            % sorted(unknown)
+        )
+
+    if _glyph_has_outline(font["glyf"], font.getGlyphName(0)):
+        raise ValueError(
+            "Public subsetting requires an empty '.notdef' (gid 0) in the "
+            "input font"
+        )
+
+
+def _public_root_decisions(font, subsetter, licensed):
+    """Decide which populate-selected publishing roots can be published.
+
+    A root is kept only when its own ordinary outline, every one of its COLR
+    layers and all glyf components referenced recursively are licensed.
+    Returns the set of approved roots.  Borrowed component outlines and layer
+    outlines are pulled in later by the regular subset closure.
+    """
+    glyph_order_list = font.getGlyphOrder()
+    real_glyphs = set(glyph_order_list)
+    glyf = font["glyf"]
+    colr = font.get("COLR")
+    colr_layers = colr.ColorLayers if colr is not None else {}
+
+    cmap_candidates = set()
+    if "cmap" in font:
+        for table in font["cmap"].tables:
+            if table.format == 14:
+                for mappings in table.uvsDict.values():
+                    for _codepoint, glyphName in mappings:
+                        if glyphName is not None:
+                            cmap_candidates.add(glyphName)
+            else:
+                cmap_candidates.update(table.cmap.values())
+
+    candidates = set(subsetter.glyph_names_requested)
+    candidates.update(
+        glyph_order_list[i]
+        for i in subsetter.glyph_ids_requested
+        if 0 <= i < len(glyph_order_list)
+    )
+    candidates.update(glyph_name for glyph_name in cmap_candidates & real_glyphs)
+    # gid 0 is license-free and can never be a publishing root.
+    candidates.discard(".notdef")
+
+    approved_roots = set()
+    for root in sorted(candidates):
+        closure, ok = _plain_outline_closure(glyf, root)
+        if not ok or not closure <= licensed:
+            continue
+        layer_names = [layer.name for layer in colr_layers.get(root, ())]
+        layer_closure = set()
+        layers_ok = True
+        for layer_name in layer_names:
+            layer_closure.add(layer_name)
+            sub_closure, ok = _plain_outline_closure(glyf, layer_name)
+            if not ok:
+                layers_ok = False
+                break
+            layer_closure |= sub_closure
+        if not layers_ok or not layer_closure <= licensed:
+            continue
+        approved_roots.add(root)
+
+    return approved_roots
+
+
 class Subsetter(object):
     class SubsettingError(Exception):
         pass
@@ -3686,11 +3942,157 @@ class Subsetter(object):
         tags = sorted(font.keys(), key=lambda tag: tagOrder.get(tag, 0))
         return [t for t in tags if t != "GlyphOrder"]
 
-    def subset(self, font):
+    def subset(self, font, *, public_glyphs=None):
+        """Subset ``font`` in place.
+
+        Passing ``public_glyphs=None`` (the default) runs the regular
+        subsetting pipeline.  Passing a set of glyph name strings switches on
+        the *public* mode: the set is treated as an outline license, and every
+        glyph that ends up in the output must be traceable to a licensed name.
+        An empty set is valid and still enables public mode.
+
+        In public mode, publishing roots are selected as usual via
+        :meth:`populate`.  A root is retained only if its ordinary outline,
+        each of its COLR layers (if any) and all glyf components referenced
+        recursively are licensed; a glyph borrowed as a component contributes
+        only its ordinary outline, never its own color layers.  Roots that
+        fail the check lose their cmap mappings and COLR records, while their
+        outlines may still be retained as components of other approved roots.
+        The result contains only approved roots, the outlines needed by them
+        and an empty ``.notdef`` (which needs no license and has no cmap or
+        COLR records).  Output is restricted to the public table whitelist,
+        and the constraints are re-checked on every ``font.save()``; they live
+        on this font instance only and do not survive a round trip through a
+        file.
+
+        Invalid inputs (non-string or unknown glyph names, fonts that are not
+        unflavored static TrueType single fonts, COLR v1, or an input
+        ``.notdef`` that carries an outline) raise :class:`ValueError`.
+        """
+        if public_glyphs is None:
+            self._prune_pre_subset(font)
+            self._closure_glyphs(font)
+            self._subset_glyphs(font)
+            self._prune_post_subset(font)
+            return
+
+        _validate_public_font(font, public_glyphs)
+        licensed = set(public_glyphs)
+
+        approved_roots = _public_root_decisions(font, self, licensed)
+
+        # Re-scope the populate() requests so the regular pipeline only
+        # publishes roots that passed the outline license.  Borrowed
+        # components and COLR layer glyphs get pulled in by standard closure;
+        # every one of them is licensed, so no unlicensed glyph can leak in.
+        # Names/gids that do not exist in the font are deliberately kept so
+        # the regular pipeline reports them through its standard
+        # MissingGlyphsSubsettingError mechanism.
+        real_glyphs = set(font.getGlyphOrder())
+        missing_names = self.glyph_names_requested - real_glyphs
+        missing_gids = {
+            gid for gid in self.glyph_ids_requested if gid >= len(font.getGlyphOrder())
+        }
+        self.glyph_names_requested = set(approved_roots) | missing_names
+        self.glyph_ids_requested = missing_gids
+        if "cmap" in font:
+            retained_codepoints = set()
+            for table in font["cmap"].tables:
+                if table.format == 14:
+                    continue
+                for codepoint, glyphName in table.cmap.items():
+                    if glyphName in approved_roots:
+                        retained_codepoints.add(codepoint)
+            self.unicodes_requested &= retained_codepoints
+
+        # A root with an unlicensed layer loses its COLR record before the
+        # regular COLR closure runs, so the rejected layers are never pulled
+        # in.  Records of glyphs kept merely as components are removed by the
+        # standard subset because those glyphs are not requested roots.
+        if "COLR" in font:
+            colr = font["COLR"]
+            colr.ColorLayers = {
+                baseGlyph: layers
+                for baseGlyph, layers in colr.ColorLayers.items()
+                if baseGlyph in approved_roots
+            }
+
+        # Public output rules override any caller-supplied options.
+        options = self.options
+        options.glyph_names = True
+        options.notdef_glyph = True
+        options.notdef_outline = False
+        options.recommended_glyphs = False
+        options.layout_closure = False
+        options.bidi_closure = False
+        options.retain_gids = False
+        options.passthrough_tables = False
+        options.drop_tables = [
+            tag for tag in options.drop_tables if tag in PUBLIC_SUBSET_TABLES
+        ]
+        # Tables outside the whitelist must never reach the output, regardless
+        # of the original no-subset / drop configuration.
+        for tag in font.keys():
+            if tag == "GlyphOrder":
+                continue
+            if tag not in PUBLIC_SUBSET_TABLES and tag not in options.drop_tables:
+                options.drop_tables.append(tag)
+
         self._prune_pre_subset(font)
         self._closure_glyphs(font)
         self._subset_glyphs(font)
         self._prune_post_subset(font)
+
+        # Defensive cleanup: cmap mappings and COLR records may only name
+        # approved roots, and no table outside the whitelist may survive.
+        if "cmap" in font:
+            for table in font["cmap"].tables:
+                if table.format == 14:
+                    table.uvsDict = {
+                        varSelector: [
+                            (codepoint, glyphName)
+                            for codepoint, glyphName in mappings
+                            if glyphName in approved_roots
+                        ]
+                        for varSelector, mappings in table.uvsDict.items()
+                    }
+                    table.uvsDict = {
+                        varSelector: mappings
+                        for varSelector, mappings in table.uvsDict.items()
+                        if mappings
+                    }
+                else:
+                    table.cmap = {
+                        codepoint: glyphName
+                        for codepoint, glyphName in table.cmap.items()
+                        if glyphName in approved_roots
+                    }
+            def _cmap_nonempty(table):
+                return bool(table.uvsDict) if table.format == 14 else bool(table.cmap)
+
+            font["cmap"].tables = [
+                table for table in font["cmap"].tables if _cmap_nonempty(table)
+            ]
+            font["cmap"].numSubTables = len(font["cmap"].tables)
+        if "COLR" in font:
+            font["COLR"].ColorLayers = {
+                baseGlyph: layers
+                for baseGlyph, layers in font["COLR"].ColorLayers.items()
+                if baseGlyph in approved_roots
+            }
+        for tag in list(font.keys()):
+            if tag == "GlyphOrder":
+                continue
+            if tag not in PUBLIC_SUBSET_TABLES:
+                del font[tag]
+
+        constraint = _PublicSubsetConstraint(licensed, approved_roots)
+        constraint.install(font)
+        # Validate once immediately so a malformed result is reported by
+        # subset() itself rather than waiting for the first save().
+        constraint.validate(font)
+        self.public_glyphs = frozenset(licensed)
+        self.public_roots = frozenset(approved_roots)
 
 
 @timer("load font")

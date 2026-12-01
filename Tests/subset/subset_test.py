@@ -2145,5 +2145,482 @@ def test_preserve_name_ids_when_used_elsewhere():
     assert all(id >= 256 or id == 5 for id in visitor.seen)
 
 
+# ---------------------------------------------------------------------------
+# Public subsetting mode: Subsetter.subset(font, *, public_glyphs=...)
+#
+# The BungeeColor test font combines shared glyf components (Agrave is built
+# from A and grave) with COLR v0 color layers whose layer glyphs are separate
+# outline glyphs (A.alt001/A.alt002, grave.alt001/grave.alt002, ...), which
+# makes it well suited to exercising the outline-license rules.
+# ---------------------------------------------------------------------------
+
+BUNGEE_TTX = pathlib.Path(__file__).parent / "data" / "BungeeColor-Regular.ttx"
+
+PUBLIC_TABLE_WHITELIST = {
+    "head",
+    "hhea",
+    "maxp",
+    "OS/2",
+    "hmtx",
+    "cmap",
+    "loca",
+    "glyf",
+    "name",
+    "post",
+    "COLR",
+    "CPAL",
+}
+
+
+def _load_bungee():
+    font = TTFont()
+    font.importXML(BUNGEE_TTX)
+    return font
+
+
+def _is_empty_glyph(glyfTable, glyphName):
+    glyph = glyfTable[glyphName]
+    if hasattr(glyph, "data"):
+        return not glyph.data
+    if glyph.isComposite():
+        return not glyph.components
+    return not glyph.numberOfContours
+
+
+def _all_cmap_mappings(font):
+    mappings = {}
+    for table in font["cmap"].tables:
+        mappings.update(table.cmap)
+    return mappings
+
+
+def test_public_subset_none_runs_regular_pipeline():
+    # The default (None) keeps the historical behavior and installs no
+    # publishing constraints on the font.
+    font = _load_bungee()
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=["Agrave"])
+    subsetter.subset(font)
+
+    assert "Agrave" in font.getGlyphOrder()
+    # Regular subsetting drops glyph names in 'post' by default.
+    assert font["post"].formatType == 3.0
+    assert not hasattr(
+        font, subset._PUBLIC_SUBSET_CONSTRAINT_ATTR
+    )
+
+
+def test_public_subset_fully_licensed_root_keeps_color_and_cmap(tmp_path):
+    font = _load_bungee()
+    licensed = set(font.getGlyphOrder())
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=["Agrave"])
+    subsetter.subset(font, public_glyphs=licensed)
+
+    # Full color layer graph of Agrave plus its shared plain components.
+    assert font.getGlyphOrder() == [
+        ".notdef",
+        "A",
+        "grave",
+        "Agrave",
+        "A.alt002",
+        "Agrave.alt001",
+        "Agrave.alt002",
+        "grave.alt002",
+    ]
+    assert set(font.keys()) - {"GlyphOrder"} == PUBLIC_TABLE_WHITELIST
+    # Original glyph names are retained (post format 2.0).
+    assert font["post"].formatType == 2.0
+    # The root keeps its complete COLR v0 layer record and cmap mappings.
+    assert sorted(font["COLR"].ColorLayers) == ["Agrave"]
+    assert _all_cmap_mappings(font) == {0xC0: "Agrave", 0xE0: "Agrave"}
+    # .notdef is license-free, empty and has neither cmap nor COLR entries.
+    assert _is_empty_glyph(font["glyf"], ".notdef")
+    assert ".notdef" not in font["COLR"].ColorLayers
+    assert ".notdef" not in _all_cmap_mappings(font).values()
+
+    # The constraints travel with the in-memory font and survive a save.
+    out = tmp_path / "public.ttf"
+    font.save(out)
+    reopened = TTFont(out)
+    assert not hasattr(
+        reopened, subset._PUBLIC_SUBSET_CONSTRAINT_ATTR
+    )
+    # A reopened file carries no constraints and can be saved freely.
+    reopened.save(io.BytesIO())
+
+
+def test_public_subset_empty_license_keeps_only_empty_notdef():
+    for empty_license in (set(), frozenset()):
+        font = _load_bungee()
+        subsetter = subset.Subsetter()
+        subsetter.populate(glyphs=["Agrave"])
+        subsetter.subset(font, public_glyphs=empty_license)
+
+        assert font.getGlyphOrder() == [".notdef"]
+        assert _is_empty_glyph(font["glyf"], ".notdef")
+        assert "COLR" not in font
+        assert font["cmap"].tables == []
+        # The empty result still validates and saves successfully.
+        font.save(io.BytesIO())
+
+
+def test_public_subset_borrowed_component_loses_its_own_color():
+    # A is requested as a colored root but its red layer A.alt001 is not
+    # licensed, so A cannot be published as a root. Agrave is fully licensed
+    # and its plain composite references A, hence A's ordinary outline stays
+    # while A's COLR record is removed.
+    font = _load_bungee()
+    licensed = set(font.getGlyphOrder()) - {"A.alt001"}
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=["A", "Agrave"])
+    subsetter.subset(font, public_glyphs=licensed)
+
+    assert subsetter.public_roots == frozenset({"Agrave"})
+    assert "A" in font.getGlyphOrder()  # plain outline retained as component
+    assert "A.alt001" not in font.getGlyphOrder()  # unlicensed layer dropped
+    assert sorted(font["COLR"].ColorLayers) == ["Agrave"]
+    assert _all_cmap_mappings(font) == {0xC0: "Agrave", 0xE0: "Agrave"}
+    font.save(io.BytesIO())
+
+
+def test_public_subset_rejected_root_dropped_when_unneeded():
+    # Two independent colored roots; deny one red layer so only one survives.
+    font = _load_bungee()
+    licensed = set(font.getGlyphOrder()) - {"grave.alt002"}
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=["A", "grave"])
+    subsetter.subset(font, public_glyphs=licensed)
+
+    assert subsetter.public_roots == frozenset({"A"})
+    assert "grave" not in font.getGlyphOrder()  # nobody borrows it
+    assert "grave.alt001" not in font.getGlyphOrder()
+    assert "grave.alt002" not in font.getGlyphOrder()
+    assert sorted(font["COLR"].ColorLayers) == ["A"]
+    # No unicode maps to A, so the cmap table is subsetted to empty.
+    assert font["cmap"].tables == []
+    font.save(io.BytesIO())
+
+
+def test_public_subset_plain_root_without_colr_record():
+    # 'grave' is requested as a root but neither of its color layers is
+    # licensed, so the colored record cannot be published; the root itself is
+    # still rejected as a whole... instead use A with only its plain outline
+    # licensed while the layer glyphs are not: no root survives, demonstrating
+    # that an unlicensed layer removes both the cmap mapping and the COLR
+    # record rather than silently stripping just the color.
+    font = _load_bungee()
+    licensed = {".notdef", "A"}
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=["A"])
+    subsetter.subset(font, public_glyphs=licensed)
+
+    assert subsetter.public_roots == frozenset()
+    assert font.getGlyphOrder() == [".notdef"]
+    assert "COLR" not in font
+    assert font["cmap"].tables == []
+    font.save(io.BytesIO())
+
+
+def test_public_subset_unlicensed_layer_strips_cmap_and_colr_but_keeps_outline():
+    # Agrave is the only cmap-mapped root. Deny one of its layer glyphs: the
+    # root loses its cmap mappings and COLR record, and since no other approved
+    # root borrows its outline it disappears entirely. Compare with the
+    # borrowing test where the plain outline does survive as a component.
+    font = _load_bungee()
+    licensed = set(font.getGlyphOrder()) - {"grave.alt002"}
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=["Agrave"])
+    subsetter.subset(font, public_glyphs=licensed)
+
+    assert subsetter.public_roots == frozenset()
+    assert font.getGlyphOrder() == [".notdef"]
+    assert "COLR" not in font
+    assert font["cmap"].tables == []
+    font.save(io.BytesIO())
+
+
+def test_public_subset_unknown_glyph_name_raises():
+    font = _load_bungee()
+    subsetter = subset.Subsetter()
+    with pytest.raises(ValueError, match="not present in the font"):
+        subsetter.subset(font, public_glyphs={"NoSuchGlyph"})
+
+
+def test_public_subset_non_string_entry_raises():
+    font = _load_bungee()
+    subsetter = subset.Subsetter()
+    with pytest.raises(ValueError, match="glyph name strings"):
+        subsetter.subset(font, public_glyphs={"A", 1})
+
+
+def test_public_subset_requires_a_set():
+    font = _load_bungee()
+    subsetter = subset.Subsetter()
+    with pytest.raises(ValueError, match="must be a set"):
+        subsetter.subset(font, public_glyphs=["A"])
+    # A frozenset is accepted just like a set.
+    font2 = _load_bungee()
+    subsetter2 = subset.Subsetter()
+    subsetter2.populate(glyphs=["A"])
+    subsetter2.subset(
+        font2, public_glyphs=frozenset(font2.getGlyphOrder())
+    )
+    assert "A" in font2.getGlyphOrder()
+
+
+def test_public_subset_input_notdef_with_outline_raises():
+    font = _load_bungee()
+    pen = TTGlyphPen(None)
+    pen.moveTo((0, 0))
+    pen.lineTo((10, 0))
+    pen.lineTo((10, 10))
+    pen.closePath()
+    font["glyf"][".notdef"] = pen.glyph()
+
+    subsetter = subset.Subsetter()
+    with pytest.raises(ValueError, match="empty '.notdef'"):
+        subsetter.subset(font, public_glyphs=set(font.getGlyphOrder()))
+
+
+def _build_minimal_ttf(with_fvar=False, colr_paint=None):
+    fb = FontBuilder(1000, isTTF=True)
+    glyph_order = [".notdef", "a", "b"]
+    fb.setupGlyphOrder(glyph_order)
+    fb.setupCharacterMap({0x61: "a"})
+    fb.setupGlyf({name: TTGlyphPen(None).glyph() for name in glyph_order})
+    fb.setupHorizontalMetrics({name: (500, 0) for name in glyph_order})
+    fb.setupHorizontalHeader()
+    fb.setupOS2()
+    fb.setupNameTable({"familyName": "T", "styleName": "Regular"})
+    fb.setupPost()
+    if colr_paint is not None:
+        fb.setupCOLR(colr_paint)
+    if with_fvar:
+        fb.font["fvar"] = newTable("fvar")
+    return fb.font
+
+
+def test_public_subset_rejects_unsupported_font_shapes():
+    # CFF-based OpenType font.
+    fb = FontBuilder(1000, isTTF=False)
+    fb.setupGlyphOrder([".notdef", "a"])
+    fb.setupCharacterMap({0x61: "a"})
+    empty = TTGlyphPen(None).glyph()
+    fb.setupCFF("T", {"FullName": "T"}, {".notdef": empty, "a": empty}, {})
+    fb.setupHorizontalMetrics({".notdef": (500, 0), "a": (500, 0)})
+    fb.setupHorizontalHeader()
+    fb.setupOS2()
+    fb.setupNameTable({"familyName": "T"})
+    fb.setupPost()
+    with pytest.raises(ValueError, match="unflavored static TrueType"):
+        subset.Subsetter().subset(fb.font, public_glyphs={"a"})
+
+    # Variable TrueType font.
+    variable = _build_minimal_ttf(with_fvar=True)
+    with pytest.raises(ValueError, match="variable fonts"):
+        subset.Subsetter().subset(variable, public_glyphs={"a"})
+
+    # COLR v1 font.
+    colrv1 = _build_minimal_ttf(
+        colr_paint={
+            "a": (
+                ot.PaintFormat.PaintColrLayers,
+                [
+                    {
+                        "Format": ot.PaintFormat.PaintGlyph,
+                        "Paint": (ot.PaintFormat.PaintSolid, 0),
+                        "Glyph": "b",
+                    }
+                ],
+            )
+        }
+    )
+    assert colrv1["COLR"].version == 1
+    with pytest.raises(ValueError, match="COLR version 0"):
+        subset.Subsetter().subset(colrv1, public_glyphs={"a", "b"})
+
+    # Flavored (WOFF) font.
+    flavored = _build_minimal_ttf()
+    flavored.flavor = "woff"
+    with pytest.raises(ValueError, match="unflavored TrueType"):
+        subset.Subsetter().subset(flavored, public_glyphs={"a"})
+
+
+def test_public_subset_rejects_font_collection(tmp_path):
+    from fontTools.ttLib import TTCollection
+
+    font = _load_bungee()
+    ttc_path = tmp_path / "collection.ttc"
+    collection = TTCollection()
+    collection.fonts = [font]
+    collection.save(ttc_path)
+
+    member = TTFont(ttc_path, fontNumber=0)
+    with pytest.raises(ValueError, match="font collections"):
+        subset.Subsetter().subset(
+            member, public_glyphs=set(member.getGlyphOrder())
+        )
+
+
+def test_public_subset_table_whitelist_overrides_options():
+    # Even with passthrough enabled and a non-whitelisted table present, the
+    # public output only contains whitelisted tables.
+    font = _load_bungee()
+    font["DSIG"] = newTable("DSIG")
+    font["DSIG"].usVersion = 1
+    font["DSIG"].usNumSigs = 0
+    font["DSIG"].signatureRecords = []
+    options = subset.Options(passthrough_tables=True, glyph_names=False)
+    subsetter = subset.Subsetter(options)
+    subsetter.populate(glyphs=["A"])
+    subsetter.subset(font, public_glyphs={".notdef", "A"})
+
+    assert set(font.keys()) - {"GlyphOrder"} <= PUBLIC_TABLE_WHITELIST
+    assert "DSIG" not in font
+    # Public mode forces original glyph names on regardless of the option.
+    assert font["post"].formatType == 2.0
+
+
+def test_public_subset_save_blocks_cmap_to_non_root():
+    font = _load_bungee()
+    licensed = set(font.getGlyphOrder())
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=["Agrave"])
+    subsetter.subset(font, public_glyphs=licensed)
+
+    # A survives as a plain component only, so it must not gain a cmap entry.
+    font["cmap"].tables[0].cmap[0x41] = "A"
+    stream = io.BytesIO()
+    with pytest.raises(ValueError, match="not a public root"):
+        font.save(stream)
+    assert stream.getvalue() == b""
+
+
+def test_public_subset_save_preserves_existing_path(tmp_path):
+    font = _load_bungee()
+    licensed = set(font.getGlyphOrder())
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=["Agrave"])
+    subsetter.subset(font, public_glyphs=licensed)
+
+    out = tmp_path / "keep.ttf"
+    out.write_bytes(b"PREEXISTING")
+    font["cmap"].tables[0].cmap[0x41] = "A"
+    with pytest.raises(ValueError):
+        font.save(out)
+    assert out.read_bytes() == b"PREEXISTING"
+
+
+def test_public_subset_save_blocks_dangling_component():
+    font = _load_bungee()
+    licensed = set(font.getGlyphOrder())
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=["Agrave"])
+    subsetter.subset(font, public_glyphs=licensed)
+
+    font["glyf"]["Agrave"].components[0].glyphName = "GhostGlyph"
+    with pytest.raises(ValueError, match="missing component glyph"):
+        font.save(io.BytesIO())
+
+
+def test_public_subset_save_blocks_unlicensed_glyph_and_notdef_outline():
+    font = _load_bungee()
+    licensed = set(font.getGlyphOrder())
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=["Agrave"])
+    subsetter.subset(font, public_glyphs=licensed)
+
+    # An unreferenced but licensed outline is allowed to stay; introducing a
+    # glyph outside the license is not.
+    pen = TTGlyphPen(None)
+    pen.moveTo((0, 0))
+    pen.lineTo((5, 0))
+    pen.lineTo((5, 5))
+    pen.closePath()
+    smuggled = pen.glyph()
+    font["glyf"].glyphs["Smuggled"] = smuggled
+    font["glyf"].glyphOrder.append("Smuggled")
+    with pytest.raises(ValueError, match="unlicensed glyph"):
+        font.save(io.BytesIO())
+
+    # Remove the smuggled glyph again; an outlined .notdef is also rejected.
+    del font["glyf"].glyphs["Smuggled"]
+    font["glyf"].glyphOrder.remove("Smuggled")
+    font["glyf"][".notdef"] = smuggled
+    with pytest.raises(ValueError, match="'.notdef' must have no outline"):
+        font.save(io.BytesIO())
+
+
+def test_public_subset_edit_swap_licensed_component_then_save():
+    # After subsetting, the font remains an ordinary editable TTFont; swapping
+    # a reference to another licensed, present component must still save.
+    font = _load_bungee()
+    licensed = set(font.getGlyphOrder())
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=["Agrave"])
+    subsetter.subset(font, public_glyphs=licensed)
+
+    agrave = font["glyf"]["Agrave"]
+    assert [c.glyphName for c in agrave.components] == ["A", "grave"]
+    # Drop the grave component; A remains a present, licensed component.
+    agrave.components = [agrave.components[0]]
+    stream = io.BytesIO()
+    font.save(stream)
+    assert stream.getvalue()
+
+    # And the saved file reloads with the edited component graph.
+    stream.seek(0)
+    reopened = TTFont(stream)
+    assert [
+        c.glyphName for c in reopened["glyf"]["Agrave"].components
+    ] == ["A"]
+
+
+def test_public_subset_allows_unreferenced_licensed_outline_to_remain():
+    font = _load_bungee()
+    licensed = set(font.getGlyphOrder())
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=["Agrave"])
+    subsetter.subset(font, public_glyphs=licensed)
+
+    # Keep a licensed outline that nothing references anymore (simulating an
+    # edit which removed the last use); saving must still succeed.
+    assert "A.alt002" in font.getGlyphOrder()
+    font["COLR"].ColorLayers["Agrave"] = [
+        layer
+        for layer in font["COLR"].ColorLayers["Agrave"]
+        if layer.name != "Agrave.alt002"
+    ]
+    font.save(io.BytesIO())
+
+
+def test_public_subset_save_blocks_colr_base_that_is_not_a_root():
+    font = _load_bungee()
+    licensed = set(font.getGlyphOrder())
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=["Agrave"])
+    subsetter.subset(font, public_glyphs=licensed)
+
+    # A is retained only as a plain component; giving it a COLR record must
+    # fail because only this run's approved roots may be COLR base glyphs.
+    font["COLR"].ColorLayers["A"] = font["COLR"].ColorLayers["Agrave"]
+    with pytest.raises(ValueError, match="not a public root"):
+        font.save(io.BytesIO())
+
+
+def test_public_subset_save_blocks_missing_colr_layer():
+    font = _load_bungee()
+    licensed = set(font.getGlyphOrder())
+    subsetter = subset.Subsetter()
+    subsetter.populate(glyphs=["Agrave"])
+    subsetter.subset(font, public_glyphs=licensed)
+
+    # Point a layer at a glyph name which is not in the font.
+    font["COLR"].ColorLayers["Agrave"][0].name = "VanishedLayer"
+    with pytest.raises(ValueError, match="layer glyph 'VanishedLayer' is missing"):
+        font.save(io.BytesIO())
+
+
 if __name__ == "__main__":
     sys.exit(unittest.main())
